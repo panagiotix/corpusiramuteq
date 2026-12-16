@@ -21,6 +21,7 @@ function names.
 """
 
 import threading
+import sys
 import time
 import os
 import re
@@ -37,7 +38,7 @@ import streamlit as st
 # MAJOR.MINOR.PATCH: PATCH = bug fixes, MINOR = new features,
 # MAJOR = changes that break existing habits or file formats.
 # ============================================================
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # ============================================================
 # Shared state that MUST persist across Streamlit reruns
@@ -3845,22 +3846,74 @@ def tiktok_get_token(client_key, client_secret):
     token = payload.get("access_token")
     if r.status_code != 200 or not token:
         msg = payload.get("error_description") or payload.get("error") or (r.text or "")[:300]
+        if "exceed" in str(msg).lower() and "limit" in str(msg).lower():
+            raise TikTokTokenLimitReached(
+                f"TikTok refuses to issue a new access token for now ({msg}). It limits how many tokens one "
+                "client can obtain; your key and secret are fine. Wait a few hours (at worst until tomorrow), "
+                "then resume — the extraction continues from where it stopped.",
+                status=r.status_code, code=payload.get("error"))
         raise TikTokAPIError(f"Could not obtain an access token: {msg}", status=r.status_code, code=payload.get("error"))
     return token, int(payload.get("expires_in") or 7200)
 
 
+class TikTokTokenLimitReached(TikTokAPIError):
+    """TikTok refuses to issue more client access tokens for the moment."""
+
+
+# One client access token per client key, shared by "Test credentials",
+# Launch, Resume and the running extraction, and reused for its whole
+# 2-hour life, as TikTok asks ("store the token and reuse it until it
+# expires"). It lives in memory only — in a module object registered in
+# sys.modules, because Streamlit re-executes app.py on every click and
+# would otherwise forget it. Never written to disk.
+TIKTOK_TOKEN_MARGIN_SECONDS = 300          # renew 5 min before expiry
+TIKTOK_MIN_FORCED_RENEWAL_SECONDS = 600    # a token rejected sooner than this is not renewed again
+_TT_TOKEN_STORE = sys.modules.get("_iramuteq_tiktok_token_store")
+if _TT_TOKEN_STORE is None:
+    import types as _types
+    _TT_TOKEN_STORE = _types.ModuleType("_iramuteq_tiktok_token_store")
+    _TT_TOKEN_STORE.tokens = {}
+    _TT_TOKEN_STORE.lock = threading.Lock()
+    sys.modules["_iramuteq_tiktok_token_store"] = _TT_TOKEN_STORE
+
+
+def tiktok_token(client_key, client_secret, force=False, rejected_token=None):
+    """Return a valid client access token, requesting a new one only when needed.
+
+    force=True means TikTok rejected `rejected_token` (401): a new token is
+    requested, unless another part of the app already replaced it, or the
+    current one is under 10 minutes old (then the credentials or the
+    project's access are the problem, and asking again would only use up
+    TikTok's token limit)."""
+    import hashlib
+    key = hashlib.sha256(f"{client_key}\0{client_secret}".encode("utf-8")).hexdigest()
+    with _TT_TOKEN_STORE.lock:
+        entry = _TT_TOKEN_STORE.tokens.get(key)
+        now = time.time()
+        fresh = entry is not None and now < entry["expires_at"] - TIKTOK_TOKEN_MARGIN_SECONDS
+        if fresh and not force:
+            return entry["token"]
+        if fresh and force and rejected_token is not None and entry["token"] != rejected_token:
+            return entry["token"]                      # already renewed elsewhere
+        if fresh and force and now - entry["obtained_at"] < TIKTOK_MIN_FORCED_RENEWAL_SECONDS:
+            raise TikTokAPIError(
+                "Authentication failed: TikTok rejected an access token obtained a few minutes ago. "
+                "Check that your client key and secret belong to an approved Research API project.", status=401)
+        token, ttl = tiktok_get_token(client_key, client_secret)
+        _TT_TOKEN_STORE.tokens[key] = {"token": token, "obtained_at": now, "expires_at": now + ttl}
+        return token
+
+
 class _TikTokToken:
-    """Client access token, refreshed shortly before its 2-hour expiry."""
+    """The worker's handle on the shared token."""
 
     def __init__(self, client_key, client_secret):
         self._key, self._secret = client_key, client_secret
-        self.token, self.expires_at = None, 0.0
+        self.token = None
 
     def get(self, force=False):
-        import time
-        if force or not self.token or time.time() > self.expires_at - 300:
-            self.token, ttl = tiktok_get_token(self._key, self._secret)
-            self.expires_at = time.time() + ttl
+        self.token = tiktok_token(self._key, self._secret, force=force,
+                                  rejected_token=self.token if force else None)
         return self.token
 
 
@@ -4568,6 +4621,9 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
     except TikTokQuotaExceeded as e:
         final_status, error_message = "paused", str(e)
         _tiktok_log(run_id, f"Paused: {e}")
+    except TikTokTokenLimitReached as e:
+        final_status, error_message = "paused", f"Paused — {e}"
+        _tiktok_log(run_id, error_message)
     except TikTokAPIError as e:
         # Credentials rejected (token request refused, or a 401 that a fresh
         # token did not fix): keep the run resumable instead of ending it.
@@ -4830,7 +4886,7 @@ def run_tiktok_app():
         client_secret = st.text_input("Client secret", type="password", key="tt_client_secret").strip()
     if st.button("Test credentials", disabled=not (client_key and client_secret)):
         try:
-            tiktok_get_token(client_key, client_secret)
+            tiktok_token(client_key, client_secret)
             st.success("Credentials accepted — an access token was obtained.")
         except TikTokAPIError as e:
             st.error(str(e))
@@ -4849,10 +4905,11 @@ def run_tiktok_app():
                     st.caption(m["error_message"])
                 if st.button("▶ Resume", key=f"tt_resume_{rid}", disabled=not (client_key and client_secret)):
                     try:
-                        tiktok_get_token(client_key, client_secret)
+                        tiktok_token(client_key, client_secret)
                     except TikTokAPIError as e:
                         # The run stays paused: nothing is lost, the user can retry.
-                        st.error(f"Not resumed — {e} Check your client key and secret, then try again.")
+                        st.error(f"Not resumed — {e}" if isinstance(e, TikTokTokenLimitReached)
+                                 else f"Not resumed — {e} Check your client key and secret, then try again.")
                     else:
                         tiktok_start_worker(rid, client_key, client_secret)
                         go_to_manager()
@@ -5029,7 +5086,7 @@ def run_tiktok_app():
         st.warning(p)
     if st.button("Launch extraction", type="primary", disabled=bool(problems), key="tt_launch"):
         try:
-            tiktok_get_token(client_key, client_secret)
+            tiktok_token(client_key, client_secret)
         except TikTokAPIError as e:
             st.error(str(e))
             return

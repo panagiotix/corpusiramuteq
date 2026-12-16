@@ -6,6 +6,19 @@ features, **MAJOR** = changes that break existing habits or file formats.
 The running version is shown in the app's sidebar and in the credit line of
 the landing page, and every extraction records the version that produced it.
 
+## 1.3.1 — 2026-12-16
+
+### Fixed
+- TikTok: the app requested a new access token far too often (Test
+  credentials, Launch, Resume and every extraction start), which could make
+  TikTok refuse new tokens with “Token renewal times exceed limit”. One token
+  is now obtained, kept in memory for its 2-hour life and shared by the whole
+  app, as TikTok recommends; it is renewed only when it nears expiry or when
+  TikTok rejects a token older than 10 minutes.
+- When TikTok refuses a new token because of that limit, the extraction now
+  pauses with an accurate message (wait, then resume) instead of asking you
+  to check your client key and secret.
+
 ## 1.3.0 — 2026-12-16
 
 ### Added
