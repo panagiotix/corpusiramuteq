@@ -6,6 +6,23 @@ features, **MAJOR** = changes that break existing habits or file formats.
 The running version is shown in the app's sidebar and in the credit line of
 the landing page, and every extraction records the version that produced it.
 
+## 1.3.0 — 2026-12-16
+
+### Added
+- **Boolean expressions for TikTok queries**, e.g.
+  `mobilisation & lycée | blocus & (lycée | université) | #17octobre`.
+  `|` / `OR`, `&` / `AND`, `!` / `-` / `NOT` before a term, brackets,
+  `#hashtags` and "quoted phrases". The expression is checked as you type,
+  with a clear message when something is wrong.
+- Because TikTok's query format cannot nest AND inside OR, each OR group
+  becomes its own search (single terms are grouped into one search). One
+  extraction runs all of them, merges the results and keeps each video once.
+  The list of searches is shown before launch, with the minimum number of
+  requests it needs.
+- The summary log lists the expression, every search and the exact queries
+  sent to TikTok; the activity log gives the new videos found by each search
+  in each date window.
+
 ## 1.2.0 — 2026-10-31
 
 ### Added

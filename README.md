@@ -18,7 +18,8 @@ Choose one of four input sources and download a ready-to-use corpus:
   corpus.
 - **TikTok (Research API)** — enter your own TikTok Research API
   credentials (client key and secret of an approved research project),
-  search videos by keyword and hashtag (combined with AND / OR), account,
+  search videos by keyword and hashtag (combined with AND / OR, or with a
+  boolean expression such as `mobilisation & lycée | #17octobre`), account,
   region and date, and build a corpus from their descriptions and/or speech
   transcripts. Metadata:
   `*date_2026-09-14 *year_2026 *month_202609 *region_fr *texttype_description`,

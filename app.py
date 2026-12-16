@@ -37,7 +37,7 @@ import streamlit as st
 # MAJOR.MINOR.PATCH: PATCH = bug fixes, MINOR = new features,
 # MAJOR = changes that break existing habits or file formats.
 # ============================================================
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ============================================================
 # Shared state that MUST persist across Streamlit reruns
@@ -4018,6 +4018,206 @@ def tiktok_describe_query(keywords, hashtags, usernames, regions, exclude_keywor
     return text
 
 
+# ---------- boolean expressions (e.g. "mobilisation & lycée | #17octobre") ----------
+TIKTOK_MAX_SEARCHES = 200
+
+
+class BooleanQueryError(ValueError):
+    pass
+
+
+def _bq_tokens(text):
+    """Operators: | or OR, & or AND, ! - or NOT, ( ). "quoted phrases".
+    Words written next to each other without an operator form one phrase."""
+    tokens = []
+    for m in re.finditer(r'"([^"]*)"|(\()|(\))|(\|)|(&)|(!)|([^\s()|&!"]+)', text or ""):
+        phrase, lp, rp, bar, amp, bang, word = m.groups()
+        if phrase is not None:
+            if phrase.strip():
+                tokens.append(("TERM", phrase.strip()))
+        elif lp:
+            tokens.append(("(", lp))
+        elif rp:
+            tokens.append((")", rp))
+        elif bar:
+            tokens.append(("OR", bar))
+        elif amp:
+            tokens.append(("AND", amp))
+        elif bang:
+            tokens.append(("NOT", bang))
+        elif word in ("OR", "AND", "NOT"):
+            tokens.append((word, word))
+        elif word.startswith("-") and len(word) > 1:
+            tokens.append(("NOT", "-"))
+            tokens.append(("TERM", word[1:]))
+        else:
+            tokens.append(("TERM", word))
+    # adjacent terms with no operator between them -> one phrase
+    merged = []
+    for t in tokens:
+        if t[0] == "TERM" and merged and merged[-1][0] == "TERM":
+            merged[-1] = ("TERM", merged[-1][1] + " " + t[1])
+        else:
+            merged.append(t)
+    return merged
+
+
+def parse_boolean_query(text):
+    """Parse an expression into OR-ed groups of AND-ed terms (disjunctive
+    normal form). Returns a list of groups; each group is a list of atoms
+    {"kind": "keyword"|"hashtag", "value": str, "negated": bool}."""
+    tokens = _bq_tokens(text)
+    if not tokens:
+        raise BooleanQueryError("The expression is empty.")
+    pos = 0
+
+    def peek():
+        return tokens[pos][0] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def atom(value, negated):
+        value = value.strip()
+        if value.startswith("#"):
+            tag = value.lstrip("#").strip()
+            if not tag:
+                raise BooleanQueryError("A “#” must be followed by a hashtag.")
+            return {"kind": "hashtag", "value": tag, "negated": negated}
+        return {"kind": "keyword", "value": value, "negated": negated}
+
+    def p_or():
+        groups = p_and()
+        while peek() == "OR":
+            take()
+            if peek() in (None, "OR", "AND", ")"):
+                raise BooleanQueryError("“|” (OR) must be followed by a term.")
+            groups = groups + p_and()
+            if len(groups) > TIKTOK_MAX_SEARCHES:
+                raise BooleanQueryError(f"The expression expands to more than {TIKTOK_MAX_SEARCHES} searches.")
+        return groups
+
+    def p_and():
+        groups = p_factor()
+        while peek() == "AND":
+            take()
+            if peek() in (None, "OR", "AND", ")"):
+                raise BooleanQueryError("“&” (AND) must be followed by a term.")
+            right = p_factor()
+            groups = [g + h for g in groups for h in right]
+            if len(groups) > TIKTOK_MAX_SEARCHES:
+                raise BooleanQueryError(f"The expression expands to more than {TIKTOK_MAX_SEARCHES} searches.")
+        return groups
+
+    def p_factor():
+        kind = peek()
+        if kind == "NOT":
+            take()
+            if peek() != "TERM":
+                raise BooleanQueryError("NOT (! or -) can only be placed before a single term, not before brackets.")
+            return [[atom(take()[1], True)]]
+        if kind == "(":
+            take()
+            groups = p_or()
+            if peek() != ")":
+                raise BooleanQueryError("A bracket “(” is never closed.")
+            take()
+            return groups
+        if kind == "TERM":
+            return [[atom(take()[1], False)]]
+        if kind is None:
+            raise BooleanQueryError("The expression ends with an operator.")
+        if kind == ")":
+            raise BooleanQueryError("A closing bracket “)” has no opening bracket.")
+        raise BooleanQueryError(f"Unexpected “{tokens[pos][1]}”: an operator must sit between two terms.")
+
+    groups = p_or()
+    if pos < len(tokens):
+        raise BooleanQueryError(f"Unexpected “{tokens[pos][1]}”: an operator is missing before it.")
+    cleaned, seen = [], set()
+    for g in groups:
+        if all(a["negated"] for a in g):
+            raise BooleanQueryError("Each OR group needs at least one term that is not negated (TikTok cannot search for “everything except …”).")
+        key = tuple(sorted({(a["kind"], a["value"].lower(), a["negated"]) for a in g}))
+        if key not in seen:            # drop exact duplicates, e.g. "a & b | b & a"
+            seen.add(key)
+            uniq, inner = [], set()
+            for a in g:
+                k = (a["kind"], a["value"].lower(), a["negated"])
+                if k not in inner:
+                    inner.add(k)
+                    uniq.append(a)
+            cleaned.append(uniq)
+    return cleaned
+
+
+def _bq_group_text(group):
+    def one(a):
+        v = ("#" if a["kind"] == "hashtag" else "") + a["value"]
+        v = f"“{v}”" if " " in v else v
+        return ("NOT " if a["negated"] else "") + v
+    return " AND ".join(one(a) for a in group)
+
+
+def tiktok_searches_from_groups(groups, usernames, regions, exclude_keywords):
+    """One TikTok search per AND-group; every single-term group is merged
+    into a single shared search (keyword IN […] OR hashtag IN […]).
+    Accounts, regions and excluded keywords apply to every search.
+    Returns [{"query": …, "label": …}, …]."""
+    def restrictions():
+        extra = []
+        if usernames:
+            extra.append({"operation": "IN", "field_name": "username", "field_values": list(usernames)})
+        if regions:
+            extra.append({"operation": "IN", "field_name": "region_code", "field_values": list(regions)})
+        return extra
+
+    singles_kw, singles_ht, searches = [], [], []
+    for g in groups:
+        if len(g) == 1 and not g[0]["negated"]:
+            (singles_kw if g[0]["kind"] == "keyword" else singles_ht).append(g[0]["value"])
+    if singles_kw or singles_ht:
+        or_c = []
+        if singles_kw:
+            or_c.append({"operation": "IN", "field_name": "keyword", "field_values": singles_kw})
+        if singles_ht:
+            or_c.append({"operation": "IN", "field_name": "hashtag_name", "field_values": singles_ht})
+        q = {}
+        and_c = restrictions()
+        if len(or_c) == 1:
+            and_c = or_c + and_c
+        else:
+            q["or"] = or_c
+        if and_c:
+            q["and"] = and_c
+        if exclude_keywords:
+            q["not"] = [{"operation": "IN", "field_name": "keyword", "field_values": list(exclude_keywords)}]
+        label = " OR ".join([f"“{v}”" if " " in v else v for v in singles_kw] + [f"#{v}" for v in singles_ht])
+        searches.append({"query": q, "label": label})
+    for g in groups:
+        if len(g) == 1 and not g[0]["negated"]:
+            continue
+        and_c, not_kw, not_ht = [], list(exclude_keywords), []
+        for a in g:
+            field = "keyword" if a["kind"] == "keyword" else "hashtag_name"
+            if a["negated"]:
+                (not_kw if field == "keyword" else not_ht).append(a["value"])
+            else:
+                and_c.append({"operation": "EQ", "field_name": field, "field_values": [a["value"]]})
+        q = {"and": and_c + restrictions()}
+        not_c = []
+        if not_kw:
+            not_c.append({"operation": "IN", "field_name": "keyword", "field_values": not_kw})
+        if not_ht:
+            not_c.append({"operation": "IN", "field_name": "hashtag_name", "field_values": not_ht})
+        if not_c:
+            q["not"] = not_c
+        searches.append({"query": q, "label": _bq_group_text(g)})
+    return searches
+
+
 # ---------- corpus construction (module-level, used by the worker) ----------
 _TT_URL_RE = re.compile(r"https?://\S+")
 _TT_TAG_RE = re.compile(r"[#@](\w+)", re.UNICODE)
@@ -4212,8 +4412,15 @@ def tiktok_finalize_outputs(run_id, status_label=None):
         f"Fields requested: {', '.join(TIKTOK_FIELDS)}",
         "",
         f"Query (plain language): {params.get('query_reading', '')}",
-        "Query sent to the API:",
-        json.dumps(params.get("query", {}), ensure_ascii=False, indent=2),
+    ] + ([f"Boolean expression: {params['expression']}"] if params.get("expression") else []) + (
+        [f"Searches run ({len(params['searches'])}; results merged, each video kept once —",
+         " a video found by several searches is counted under the first one in the activity log):"]
+        + [f"  {i}. {s.get('label', '')}" for i, s in enumerate(params["searches"], 1)]
+        + ["", "Queries sent to the API:"]
+        + [f"  {i}. {json.dumps(s['query'], ensure_ascii=False)}" for i, s in enumerate(params["searches"], 1)]
+        if params.get("searches") else
+        ["Query sent to the API:", json.dumps(params.get("query", {}), ensure_ascii=False, indent=2)]
+    ) + [
         "",
         "Corpus options:",
         json.dumps(params.get("corpus_options", {}), ensure_ascii=False, indent=2),
@@ -4243,13 +4450,24 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
     import time
     params = read_run_json(run_id, "params.json", default={}) or {}
     windows = params.get("windows", [])
-    query = params.get("query", {})
+    # A run is a list of searches (one, or several from a boolean expression),
+    # each run over every date window. Work unit = (search, window). The
+    # state's "window" key holds the unit index; for one-search runs (all
+    # runs made before 1.3.0) it is simply the window index.
+    searches = params.get("searches") or [{"query": params.get("query", {}), "label": params.get("query_reading", "")}]
+    units = [(si, wi) for si in range(len(searches)) for wi in range(len(windows))]
     max_videos = int(params.get("max_videos") or 0)
     state = read_run_json(run_id, "state.json", default=None) or {"window": 0, "cursor": 0, "search_id": None}
     _, seen = _tt_load_videos(run_id)
     token_mgr = _TikTokToken(client_key, client_secret)
     t0 = time.time()
     start_window = state.get("window", 0)
+
+    def unit_label(si, wi):
+        w = f"window {wi + 1}/{len(windows)} ({windows[wi][0]}–{windows[wi][1]})"
+        if len(searches) == 1:
+            return w[0].upper() + w[1:]
+        return f"Search {si + 1}/{len(searches)} [{searches[si].get('label', '')}] · {w}"
 
     # Liveness signal, in its own file (never in meta.json, so it cannot race
     # with status updates). Streamlit re-executes app.py on every interaction,
@@ -4283,8 +4501,11 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
         cursor, search_id = state.get("cursor", 0), state.get("search_id")
         resumed_mid_window = bool(cursor)
         stop_all = False
-        while wi < len(windows) and not stop_all:
-            w_start, w_end = windows[wi]
+        while wi < len(units) and not stop_all:
+            si, win = units[wi]
+            query = searches[si]["query"]
+            w_start, w_end = windows[win]
+            where = unit_label(si, win)
             window_new = 0
             while True:
                 if cancelled():
@@ -4294,7 +4515,7 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
                     _tiktok_log(run_id, f"Reached the maximum of {max_videos:,} videos; stopping.")
                     stop_all = True
                     break
-                progress(current=f"Window {wi + 1}/{len(windows)} ({w_start}–{w_end}) · {len(seen):,} videos so far")
+                progress(current=f"{where} · {len(seen):,} videos so far")
                 try:
                     data = tiktok_query_page(token_mgr, query, w_start, w_end, cursor, search_id, cancelled=cancelled)
                 except TikTokQuotaExceeded:
@@ -4306,12 +4527,12 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
                     if resumed_mid_window and cursor:
                         # search_id from a previous session may have expired:
                         # restart this window from the beginning (duplicates are skipped).
-                        _tiktok_log(run_id, f"Window {w_start}–{w_end}: could not continue the earlier pagination ({e}); restarting this window.")
+                        _tiktok_log(run_id, f"{where}: could not continue the earlier pagination ({e}); restarting this window.")
                         cursor, search_id, resumed_mid_window = 0, None, False
                         continue
                     if getattr(e, "status", None) == 401:
                         raise
-                    _tiktok_log(run_id, f"Window {w_start}–{w_end}: stopped at cursor {cursor} — {e}. "
+                    _tiktok_log(run_id, f"{where}: stopped at cursor {cursor} — {e}. "
                                         f"Videos collected so far in this window are kept.")
                     progress(errors=int((read_run_meta(run_id) or {}).get("errors", 0)) + 1)
                     break
@@ -4337,12 +4558,12 @@ def _tiktok_worker(run_id, client_key, client_secret, cancel_event):
                 time.sleep(TIKTOK_PAGE_DELAY)
             if final_status == "cancelled":
                 break
-            _tiktok_log(run_id, f"Window {w_start}–{w_end}: {window_new:,} new videos.")
+            _tiktok_log(run_id, f"{where}: {window_new:,} new videos.")
             wi += 1
             cursor, search_id = 0, None
             write_run_json(run_id, "state.json", {"window": wi, "cursor": 0, "search_id": None})
             done_now = wi - start_window
-            eta = (time.time() - t0) / done_now * (len(windows) - wi) if done_now > 0 else None
+            eta = (time.time() - t0) / done_now * (len(units) - wi) if done_now > 0 else None
             progress(processed=wi, eta_seconds=eta)
     except TikTokQuotaExceeded as e:
         final_status, error_message = "paused", str(e)
@@ -4588,7 +4809,7 @@ def run_tiktok_app():
             done = min(int(run.get("processed") or 0), total)
             eta = run.get("eta_seconds")
             eta_text = f" · ~{format_eta(eta)} remaining" if eta is not None else ""
-            st.progress(done / total, text=f"Date windows {done:,} / {total:,}{eta_text} · {run.get('current') or 'Processing…'}")
+            st.progress(done / total, text=f"Steps {done:,} / {total:,}{eta_text} · {run.get('current') or 'Processing…'}")
             st.info("Your extraction did not disappear. It is running in the background and its progress is stored "
                     "persistently. Open **Extractions manager** to follow it, cancel it, or download the result when it "
                     "finishes. A new TikTok extraction can be launched once this one has ended.")
@@ -4622,7 +4843,7 @@ def run_tiktok_app():
         for m in paused:
             rid = m["run_id"]
             with st.container(border=True):
-                st.markdown(f"**{m.get('label', rid)}** · {int(m.get('processed') or 0)} / {int(m.get('total') or 0)} date windows · "
+                st.markdown(f"**{m.get('label', rid)}** · {int(m.get('processed') or 0)} / {int(m.get('total') or 0)} steps (searches × date windows) · "
                             f"{int(m.get('videos_fetched') or 0):,} videos so far")
                 if m.get("error_message"):
                     st.caption(m["error_message"])
@@ -4638,20 +4859,38 @@ def run_tiktok_app():
 
     # ---------- 2. query ----------
     st.markdown('<div class="section-title">2 · What to collect</div>', unsafe_allow_html=True)
-    st.markdown('<div class="section-note">Enter one term per line. TikTok matches keywords approximately (in descriptions and hashtags), so check the results.</div>', unsafe_allow_html=True)
+    query_mode = st.radio(
+        "How do you want to write the query?", ["fields", "expression"], horizontal=True, key="tt_query_mode",
+        format_func={"fields": "Keyword and hashtag fields",
+                     "expression": "Boolean expression (e.g. mobilisation & lycée | #17octobre)"}.get)
     mode_labels = {"any": "ANY of them (OR)", "all": "ALL of them (AND)"}
-    q1, q2 = st.columns(2)
-    with q1:
-        kw_text = st.text_area("Keywords", key="tt_keywords", height=110, placeholder="intelligence artificielle\nChatGPT")
-        keyword_mode = st.radio("Videos must contain…", ["any", "all"], format_func=mode_labels.get,
-                                horizontal=True, key="tt_kw_mode")
-    with q2:
-        tags_text = st.text_area("Hashtags (without #)", key="tt_hashtags", height=110, placeholder="ia\nchatgpt")
-        hashtag_mode = st.radio("Videos must carry…", ["any", "all"], format_func=mode_labels.get,
-                                horizontal=True, key="tt_ht_mode")
-    combine = st.radio("Combine the keyword group and the hashtag group with",
-                       ["or", "and"], format_func={"or": "OR — either group is enough", "and": "AND — both groups must match"}.get,
-                       horizontal=True, key="tt_combine")
+    keywords, hashtags, keyword_mode, hashtag_mode, combine = [], [], "any", "any", "or"
+    expression = ""
+    if query_mode == "fields":
+        st.markdown('<div class="section-note">Enter one term per line. TikTok matches keywords approximately (in descriptions and hashtags), so check the results.</div>', unsafe_allow_html=True)
+        q1, q2 = st.columns(2)
+        with q1:
+            kw_text = st.text_area("Keywords", key="tt_keywords", height=110, placeholder="intelligence artificielle\nChatGPT")
+            keyword_mode = st.radio("Videos must contain…", ["any", "all"], format_func=mode_labels.get,
+                                    horizontal=True, key="tt_kw_mode")
+        with q2:
+            tags_text = st.text_area("Hashtags (without #)", key="tt_hashtags", height=110, placeholder="ia\nchatgpt")
+            hashtag_mode = st.radio("Videos must carry…", ["any", "all"], format_func=mode_labels.get,
+                                    horizontal=True, key="tt_ht_mode")
+        combine = st.radio("Combine the keyword group and the hashtag group with",
+                           ["or", "and"], format_func={"or": "OR — either group is enough", "and": "AND — both groups must match"}.get,
+                           horizontal=True, key="tt_combine")
+        keywords, hashtags = _split_terms(kw_text), _split_terms(tags_text)
+    else:
+        st.markdown(
+            '<div class="section-note">'
+            '<code>|</code> or <code>OR</code> = or · <code>&amp;</code> or <code>AND</code> = and · '
+            '<code>!</code>, <code>-</code> or <code>NOT</code> before a term = not · <code>( )</code> to group · '
+            '<code>#word</code> = hashtag · <code>"two words"</code> = phrase (words written side by side without an operator also form one phrase). '
+            '&amp; binds tighter than |: <code>a &amp; b | c</code> means (a and b) or c. TikTok matches keywords approximately, so check the results.'
+            '</div>', unsafe_allow_html=True)
+        expression = st.text_area("Boolean expression", key="tt_expression", height=140,
+                                  placeholder="mobilisation & lycée | blocus & (lycée | université) | #17octobre & mobilisation")
     q3, q4 = st.columns(2)
     with q3:
         users_text = st.text_area("Restrict to accounts (usernames — optional, any of them)", key="tt_users", height=80)
@@ -4668,26 +4907,57 @@ def run_tiktok_app():
         max_videos = st.number_input("Maximum number of videos (0 = no limit)", min_value=0, value=10000, step=1000, key="tt_max",
                                      help="Protects your daily quota (about 1,000 requests of up to 100 videos each — check your project's current limits).")
 
-    keywords, hashtags = _split_terms(kw_text), _split_terms(tags_text)
     usernames, excluded = _split_terms(users_text), _split_terms(excl_text)
     regions = [r.upper() for r in _split_terms(regions_text)]
-    query, query_problem = tiktok_build_query(keywords, hashtags, usernames, regions, excluded,
-                                              keyword_mode, hashtag_mode, combine)
-    reading = tiktok_describe_query(keywords, hashtags, usernames, regions, excluded, keyword_mode, hashtag_mode, combine)
+    searches, query_problem = [], None
+    if query_mode == "fields":
+        query, query_problem = tiktok_build_query(keywords, hashtags, usernames, regions, excluded,
+                                                  keyword_mode, hashtag_mode, combine)
+        reading = tiktok_describe_query(keywords, hashtags, usernames, regions, excluded, keyword_mode, hashtag_mode, combine)
+        if query and not query_problem:
+            searches = [{"query": query, "label": reading}]
+    else:
+        query, reading = {}, ""
+        if expression.strip():
+            try:
+                groups = parse_boolean_query(expression)
+                searches = tiktok_searches_from_groups(groups, usernames, regions, excluded)
+                query = searches[0]["query"]
+                restr = []
+                if usernames:
+                    restr.append("posted by " + ", ".join("@" + u for u in usernames))
+                if regions:
+                    restr.append("from region " + " or ".join(regions))
+                if excluded:
+                    restr.append("not containing " + " or ".join(f"“{k}”" for k in excluded))
+                reading = (f"Boolean expression, run as {len(searches)} search{'es' if len(searches) > 1 else ''}"
+                           + (" — every one " + ", ".join(restr) if restr else ""))
+            except BooleanQueryError as e:
+                query_problem = f"Boolean expression: {e}"
 
     with st.expander("Advanced: edit the raw API query (JSON)"):
-        st.caption("Leave empty to use the query built from the fields above. TikTok's syntax: every `and` "
-                   "condition must hold, at least one `or` condition must hold, no `not` condition may hold.")
+        st.caption("Leave empty to use the query built above. A raw query replaces it and runs as one single search. "
+                   "TikTok's syntax: every `and` condition must hold, at least one `or` condition must hold, "
+                   "no `not` condition may hold — conditions cannot be nested.")
         raw_query = st.text_area("Raw query", key="tt_raw_query", height=160, placeholder=json.dumps(query, ensure_ascii=False, indent=2))
         if raw_query.strip():
             try:
                 query, query_problem, reading = json.loads(raw_query), None, "Custom JSON query (see below)."
+                searches, expression = [{"query": query, "label": "Custom JSON query"}], ""
             except ValueError as e:
                 st.error(f"Invalid JSON: {e}")
-                query = {}
-        st.json(query)
+                query, searches = {}, []
+        st.json(query if len(searches) <= 1 else [s["query"] for s in searches])
     if query_problem:
         st.error(query_problem)
+    elif len(searches) > 1:
+        st.markdown(
+            f'<div class="query-reading"><strong>Your expression runs {len(searches)} searches on TikTok.</strong> '
+            "TikTok's query format cannot nest AND inside OR, so each OR group becomes its own search "
+            "(single terms are grouped into one). The results are merged and each video is kept once.</div>",
+            unsafe_allow_html=True)
+        with st.expander(f"See the {len(searches)} searches", expanded=len(searches) <= 8):
+            st.markdown("\n".join(f"{i}. {s['label']}" for i, s in enumerate(searches, 1)))
     elif reading:
         st.markdown(f'<div class="query-reading"><strong>Your query reads:</strong> {reading}.</div>', unsafe_allow_html=True)
 
@@ -4734,15 +5004,26 @@ def run_tiktok_app():
     if not (client_key and client_secret):
         problems.append("Enter your client key and secret.")
     if query_problem:
-        problems.append("Fix the query logic above.")
-    elif not query:
-        problems.append("Give at least one keyword, hashtag, account or region.")
+        problems.append("Fix the query above.")
+    elif not searches or not all(s["query"] for s in searches):
+        problems.append("Give at least one keyword, hashtag, account or region." if query_mode == "fields"
+                        else "Write a boolean expression.")
     if start_date > end_date:
         problems.append("The start date is after the end date.")
     windows = tiktok_date_windows(start_date, end_date) if start_date <= end_date else []
+    n_units = max(len(searches), 1) * len(windows)
     if windows:
-        st.caption(f"{len(windows)} date window(s) of up to {TIKTOK_WINDOW_DAYS} days will be queried, each paginated by {TIKTOK_PAGE_SIZE} videos.")
-    label = st.text_input("Name for this extraction", value=f"TikTok · {', '.join((keywords + hashtags + usernames)[:3]) or 'query'} · "
+        st.caption(f"{len(windows)} date window(s) of up to {TIKTOK_WINDOW_DAYS} days"
+                   + (f" × {len(searches)} searches = {n_units} search-and-window steps, i.e. at least {n_units} requests "
+                      f"(plus one per additional {TIKTOK_PAGE_SIZE} videos found)" if len(searches) > 1 else
+                      f", each paginated by {TIKTOK_PAGE_SIZE} videos")
+                   + ".")
+        if n_units > 300:
+            st.warning(f"This needs at least {n_units} requests, a large part of a daily quota of about 1,000. "
+                       "The extraction pauses when the quota is reached and can be resumed the next day.")
+    name_terms = (keywords + hashtags + usernames)[:3] if query_mode == "fields" else \
+        [t[1] for t in _bq_tokens(expression) if t[0] == "TERM"][:3]
+    label = st.text_input("Name for this extraction", value=f"TikTok · {', '.join(name_terms) or 'query'} · "
                                                             f"{start_date:%Y-%m-%d}→{end_date:%Y-%m-%d}", key="tt_label")
     for p in problems:
         st.warning(p)
@@ -4752,14 +5033,16 @@ def run_tiktok_app():
         except TikTokAPIError as e:
             st.error(str(e))
             return
-        run_id = create_run("tiktok", label, total=len(windows), extra={"status": "starting", "videos_fetched": 0})
+        run_id = create_run("tiktok", label, total=n_units, extra={"status": "starting", "videos_fetched": 0})
         write_run_json(run_id, "params.json", {
-            "query": query, "query_reading": reading, "start_date": start_date.strftime("%Y%m%d"),
+            "query": searches[0]["query"], "searches": searches, "expression": expression.strip(),
+            "query_reading": reading, "start_date": start_date.strftime("%Y%m%d"),
             "end_date": end_date.strftime("%Y%m%d"), "windows": windows, "max_videos": int(max_videos),
             "corpus_options": corpus_options,
         })
         write_run_json(run_id, "state.json", {"window": 0, "cursor": 0, "search_id": None})
-        _tiktok_log(run_id, f"Extraction started: {len(windows)} window(s), query {json.dumps(query, ensure_ascii=False)}")
+        _tiktok_log(run_id, f"Extraction started: {len(searches)} search(es) × {len(windows)} window(s)"
+                            + (f", expression: {expression.strip()}" if expression.strip() else f", query {json.dumps(searches[0]['query'], ensure_ascii=False)}"))
         tiktok_start_worker(run_id, client_key, client_secret)
         go_to_manager()
 
